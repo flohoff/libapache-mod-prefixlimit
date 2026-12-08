@@ -1,3 +1,9 @@
+prefixlimit (6) bookworm; urgency=medium
+
+  * Add per-prefix to spread out limit to a per class and prefix rule
+
+ -- Florian Lohoff <f@zz.de>  Tue, 08 Dec 2026 14:30:57 +0100
+
 prefixlimit (5) bookworm; urgency=medium
 
   * Add configurable RetryAfter and LimitMessage
