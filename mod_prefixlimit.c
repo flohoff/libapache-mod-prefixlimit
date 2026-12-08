@@ -31,8 +31,9 @@ module AP_MODULE_DECLARE_DATA prefixlimit_module;
 
 typedef struct {
   const char *cls;
-  int neg;     /* rule applies to clients NOT in cls */
-  int id;      /* bucket index */
+  int neg; /* rule applies to clients NOT in cls */
+  int per_prefix;
+  int id;      /* index among plain or per-prefix rules */
   double rate; /* tokens per second */
   double burst;
 } rule_t;
@@ -41,6 +42,8 @@ typedef struct {
   trie_t *trie;
   apr_array_header_t *classes; /* const char * */
   apr_array_header_t *counts;  /* int, per class */
+  apr_array_header_t *pclass;  /* int, class id per prefix */
+  int base;                    /* first per-prefix slot of this list */
   const char *path;
   int status; /* 0 = unset */
 } srv_cfg;
@@ -58,7 +61,8 @@ typedef struct {
   int init;
 } bucket_t;
 
-static int nrules;
+static int nplain, nper; /* rules without/with per-prefix */
+static int nslots;       /* buckets per per-prefix rule */
 static apr_shm_t *shm;
 static bucket_t *buckets;
 static apr_global_mutex_t *mutex;
@@ -73,6 +77,7 @@ static void *merge_srv(apr_pool_t *p, void *b, void *a) {
   c->trie = add->trie ? add->trie : base->trie;
   c->classes = add->trie ? add->classes : base->classes;
   c->counts = add->trie ? add->counts : base->counts;
+  c->pclass = add->trie ? add->pclass : base->pclass;
   c->path = add->trie ? add->path : base->path;
   c->status = add->status ? add->status : base->status;
   return c;
@@ -137,10 +142,11 @@ static int on_entry(void *ud, const char *prefix, const char *cls, char *err,
     return 1;
   }
   int id = class_id(c, cls);
-  if (trie_insert(c->cfg->trie, addr, bits, id)) {
+  if (trie_insert(c->cfg->trie, addr, bits, c->n)) {
     apr_snprintf(err, errlen, "out of memory");
     return 1;
   }
+  *(int *)apr_array_push(c->cfg->pclass) = id;
   ((int *)c->cfg->counts->elts)[id]++;
   c->n++;
   return 0;
@@ -206,6 +212,7 @@ static const char *cmd_list(cmd_parms *cmd, void *dummy, const char *arg) {
   apr_pool_cleanup_register(p, cfg->trie, trie_cleanup, apr_pool_cleanup_null);
   cfg->classes = apr_array_make(p, 4, sizeof(const char *));
   cfg->counts = apr_array_make(p, 4, sizeof(int));
+  cfg->pclass = apr_array_make(p, 64, sizeof(int));
   cfg->path = path;
   ctx.cfg = cfg;
   ctx.pool = p;
@@ -221,15 +228,22 @@ static const char *cmd_list(cmd_parms *cmd, void *dummy, const char *arg) {
   return NULL;
 }
 
-/* ---- PrefixRateLimit <class> <rate>/<s|m> [burst=N] ---- */
+/* ---- PrefixRateLimit <class> <rate>/<s|m> [burst=N] [per-prefix] ---- */
 
-static const char *cmd_rate(cmd_parms *cmd, void *mconfig, const char *cls,
-                            const char *rate, const char *opt) {
+static const char *cmd_rate(cmd_parms *cmd, void *mconfig, int argc,
+                            char *const argv[]) {
   dir_cfg *dc = mconfig;
+  const char *cls, *rate;
   rule_t *r;
   char *end;
-  double n = strtod(rate, &end), per = 1;
-  int neg = 0;
+  double n, per = 1, burst = 0;
+  int neg = 0, per_prefix = 0, i;
+
+  if (argc < 2)
+    return "usage: <class> <rate>/<s|m> [burst=N] [per-prefix]";
+  cls = argv[0];
+  rate = argv[1];
+  n = strtod(rate, &end);
 
   if (end == rate || n <= 0 || *end != '/' ||
       (end[1] != 's' && end[1] != 'm') || end[2])
@@ -242,20 +256,23 @@ static const char *cmd_rate(cmd_parms *cmd, void *mconfig, const char *cls,
   }
   if (!*cls || *cls == '!')
     return "class name must not be empty or start with '!'";
+  for (i = 2; i < argc; i++) {
+    if (!strcmp(argv[i], "per-prefix")) {
+      per_prefix = 1;
+    } else if (strncmp(argv[i], "burst=", 6) ||
+               (burst = strtod(argv[i] + 6, &end)) < 1 || *end) {
+      return "options are burst=N (N >= 1) and per-prefix";
+    }
+  }
   if (!dc->rules)
     dc->rules = apr_array_make(cmd->pool, 2, sizeof(rule_t));
   r = apr_array_push(dc->rules);
   r->cls = apr_pstrdup(cmd->pool, cls);
   r->neg = neg;
-  r->id = nrules++;
+  r->per_prefix = per_prefix;
+  r->id = per_prefix ? nper++ : nplain++;
   r->rate = n / per;
-  r->burst = r->rate < 1 ? 1 : ceil(r->rate);
-  if (opt) {
-    double b;
-    if (strncmp(opt, "burst=", 6) || (b = strtod(opt + 6, &end)) < 1 || *end)
-      return "third argument must be burst=N (N >= 1)";
-    r->burst = b;
-  }
+  r->burst = burst ? burst : r->rate < 1 ? 1 : ceil(r->rate);
   return NULL;
 }
 
@@ -300,8 +317,9 @@ static const char *cmd_message(cmd_parms *cmd, void *mconfig, const char *text,
 static const command_rec cmds[] = {
     AP_INIT_TAKE1("PrefixListFile", cmd_list, NULL, RSRC_CONF,
                   "YAML file with prefix/class entries"),
-    AP_INIT_TAKE23("PrefixRateLimit", cmd_rate, NULL, RSRC_CONF | ACCESS_CONF,
-                   "<class> <rate>/<s|m> [burst=N]"),
+    AP_INIT_TAKE_ARGV("PrefixRateLimit", cmd_rate, NULL,
+                      RSRC_CONF | ACCESS_CONF,
+                      "<class> <rate>/<s|m> [burst=N] [per-prefix]"),
     AP_INIT_TAKE1("PrefixRateLimitStatus", cmd_status, NULL, RSRC_CONF,
                   "status code when limited (default 429)"),
     AP_INIT_TAKE1("PrefixRateLimitRetryAfter", cmd_retry, NULL,
@@ -317,7 +335,7 @@ static const command_rec cmds[] = {
 static int pre_config(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp) {
   (void)plog;
   (void)ptemp;
-  nrules = 0;
+  nplain = nper = 0;
   ap_mutex_register(pconf, MUTEX_TYPE, NULL, APR_LOCK_DEFAULT, 0);
   return OK;
 }
@@ -357,9 +375,34 @@ static void log_lists(server_rec *s) {
   }
 }
 
+/* Give each distinct list its own slot range; slot 0 is for unlisted. */
+static void assign_slots(server_rec *s) {
+  server_rec *sp, *prev;
+
+  nslots = 1;
+  for (sp = s; sp; sp = sp->next) {
+    srv_cfg *c = ap_get_module_config(sp->module_config, &prefixlimit_module);
+    if (!c->trie)
+      continue;
+    for (prev = s; prev != sp; prev = prev->next) {
+      srv_cfg *o =
+          ap_get_module_config(prev->module_config, &prefixlimit_module);
+      if (o->trie == c->trie) {
+        c->base = o->base;
+        break;
+      }
+    }
+    if (prev == sp) {
+      c->base = nslots;
+      nslots += c->pclass->nelts;
+    }
+  }
+}
+
 static int post_config(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp,
                        server_rec *s) {
   apr_status_t rv;
+  apr_size_t size;
   void *first;
   (void)plog;
   (void)ptemp;
@@ -373,17 +416,19 @@ static int post_config(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp,
   shm = NULL;
   buckets = NULL;
   mutex = NULL;
-  if (nrules == 0)
+  if (nplain + nper == 0)
     return OK;
 
-  rv = apr_shm_create(&shm, sizeof(bucket_t) * nrules, NULL, pconf);
+  assign_slots(s);
+  size = sizeof(bucket_t) * (nplain + (apr_size_t)nper * nslots);
+  rv = apr_shm_create(&shm, size, NULL, pconf);
   if (rv != APR_SUCCESS) {
     ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "prefixlimit: shm create");
     return HTTP_INTERNAL_SERVER_ERROR;
   }
   apr_pool_cleanup_register(pconf, NULL, shm_cleanup, apr_pool_cleanup_null);
   buckets = apr_shm_baseaddr_get(shm);
-  memset(buckets, 0, sizeof(bucket_t) * nrules);
+  memset(buckets, 0, size);
 
   rv = ap_global_mutex_create(&mutex, NULL, MUTEX_TYPE, NULL, s, pconf, 0);
   if (rv != APR_SUCCESS)
@@ -403,8 +448,10 @@ static void child_init(apr_pool_t *p, server_rec *s) {
 /* ---- request ---- */
 
 /* Take a token; returns 0 ok, else seconds to wait (>=1). */
-static int take(const rule_t *r) {
-  bucket_t *b = &buckets[r->id];
+static int take(const rule_t *r, int slot) {
+  bucket_t *b =
+      &buckets[r->per_prefix ? nplain + (apr_size_t)r->id * nslots + slot
+                             : (apr_size_t)r->id];
   apr_time_t now = apr_time_now();
   double wait = 0;
 
@@ -433,7 +480,7 @@ static int check_access(request_rec *r) {
   apr_sockaddr_t *sa = r->useragent_addr;
   unsigned char a[16];
   const char *cls;
-  int id, i;
+  int pfx, slot, i;
 
   if (!ap_is_initial_req(r) || !sc->trie || !sa)
     return DECLINED;
@@ -446,8 +493,12 @@ static int check_access(request_rec *r) {
   } else {
     return DECLINED;
   }
-  id = trie_lookup(sc->trie, a);
-  cls = id < 0 ? NULL : ((const char **)sc->classes->elts)[id];
+  pfx = trie_lookup(sc->trie, a);
+  cls =
+      pfx < 0
+          ? NULL
+          : ((const char **)sc->classes->elts)[((int *)sc->pclass->elts)[pfx]];
+  slot = pfx < 0 ? 0 : sc->base + pfx;
   if (cls)
     apr_table_setn(r->subprocess_env, "PREFIX_CLASS", cls);
 
@@ -458,7 +509,7 @@ static int check_access(request_rec *r) {
     int wait, match = cls && !strcmp(rule->cls, cls);
     if (match == rule->neg)
       continue;
-    wait = take(rule);
+    wait = take(rule, slot);
     if (wait) {
       const char *retry = apr_itoa(r->pool, dc->retry > 0 ? dc->retry : wait);
       ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r,

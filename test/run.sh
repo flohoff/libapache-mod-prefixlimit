@@ -17,16 +17,18 @@ codes() { # n curl-args...
 }
 
 rm -rf "$ROOT"
-mkdir -p "$ROOT"/{logs,run,htdocs/limited,htdocs/open,htdocs/msg,htdocs/fixed,htdocs/custom,htdocs/neg}
+mkdir -p "$ROOT"/{logs,run,htdocs/limited,htdocs/open,htdocs/msg,htdocs/fixed,htdocs/custom,htdocs/neg,htdocs/perpfx,htdocs/perneg}
 echo hi > "$ROOT/htdocs/limited/x.txt"
 echo hi > "$ROOT/htdocs/open/x.txt"
-for d in msg fixed custom neg; do echo hi > "$ROOT/htdocs/$d/x.txt"; done
+for d in msg fixed custom neg perpfx perneg; do echo hi > "$ROOT/htdocs/$d/x.txt"; done
 cat > "$ROOT/prefixes-test.yaml" <<EOF
 - prefix: 127.0.0.0/8
   class: testcls
 - prefix: ::1/128
   class: testcls
 - prefix: 1.92.0.0/16
+  class: aicrawler
+- prefix: 5.6.0.0/16
   class: aicrawler
 EOF
 perl -pe "s#\@ROOT\@#$ROOT#g; s#\@SRC\@#$SRC#g" "$SRC/test/httpd-test.conf" > "$ROOT/httpd.conf"
@@ -90,6 +92,17 @@ check "neg: other class limited" "$(codes 4 $URL/neg/x.txt)" "1 200 3 429"
 sleep 1.2
 check "neg: unlisted limited" "$(codes 4 -H 'X-Forwarded-For: 8.8.8.8' $URL/neg/x.txt)" "1 200 3 429"
 sleep 1.2
+
+# per-prefix: one bucket per class and prefix
+xff() { code -H "X-Forwarded-For: $1" "$URL/$2/x.txt"; }
+check "per-prefix first ok" "$(xff 1.92.5.5 perpfx)" 200
+check "per-prefix same prefix limited" "$(xff 1.92.6.6 perpfx)" 429
+check "per-prefix other prefix ok" "$(xff 5.6.1.1 perpfx)" 200
+check "per-prefix other prefix limited" "$(xff 5.6.1.1 perpfx)" 429
+check "per-prefix neg first ok" "$(xff 1.92.5.5 perneg)" 200
+check "per-prefix neg other prefix ok" "$(xff 5.6.1.1 perneg)" 200
+check "per-prefix neg unlisted ok" "$(xff 8.8.8.8 perneg)" 200
+check "per-prefix neg unlisted shared" "$(xff 9.9.9.9 perneg)" 429
 
 # ipv6
 sleep 1.2
